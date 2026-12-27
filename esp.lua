@@ -1,8 +1,7 @@
 --[[
     esp.lua — universal ESP add-on for gui-library (iOS 26 liquid glass UI).
-    No game-specific offsets: reads Character, Humanoid, bounding box and camera,
-    so it works in any Roblox place. Uses the executor's Drawing API when present
-    and falls back to ScreenGui frames when it is not.
+    No game-specific offsets: reads Character, Humanoid, Head, HumanoidRootPart
+    and the active Camera, so it works in any Roblox place.
 
     Load:
         loadstring(game:HttpGet("https://raw.githubusercontent.com/kirty65/esp/main/esp.lua"))()
@@ -10,9 +9,9 @@
     Requires gui-library (fetched below from its own repo, never modified):
         https://raw.githubusercontent.com/kirty65/gui-library/main/gui_library.lua
 
-    Options live in the ESP tab: master toggle + keybind (default RightControl),
-    team check, box / health bar / name / distance / tracer, max distance,
-    health colouring, team colouring.
+    Perf: no per-frame GetBoundingBox scan, per-player part cache, dirty-checked
+    renderer setters (Drawing properties are only written when a value actually
+    changes), integer-rounded coordinates, hide pass only touches stale states.
 ]]
 
 local REPO = "https://raw.githubusercontent.com/kirty65/gui-library/main/"
@@ -75,7 +74,10 @@ Extra:AddSlider("ESP_MaxDistance", { Text = "Max distance", Default = 1000, Min 
     :OnChanged(function(v) Cfg.MaxDistance = tonumber(v) or 1000 end)
 
 -- Renderer backends ----------------------------------------------------------------------------------------------------
-local viewport = 2 -- Enum.Font.Gotham
+-- Every setter is dirty-checked: Drawing property writes cross into C++ and are
+-- the main source of lag when called 60x/sec per player, so they only fire when
+-- the rounded value actually changed.
+local DRAW_FONT = 2 -- Gotham-ish UI font
 
 local function createDrawingRenderer()
     local box = Drawing.new("Square")
@@ -101,7 +103,7 @@ local function createDrawingRenderer()
 
     local nameText = Drawing.new("Text")
     nameText.Size = 14
-    nameText.Font = viewport
+    nameText.Font = DRAW_FONT
     nameText.Center = true
     nameText.Outline = true
     nameText.OutlineColor = Color3.fromRGB(0, 0, 0)
@@ -111,7 +113,7 @@ local function createDrawingRenderer()
 
     local distText = Drawing.new("Text")
     distText.Size = 13
-    distText.Font = viewport
+    distText.Font = DRAW_FONT
     distText.Center = true
     distText.Outline = true
     distText.OutlineColor = Color3.fromRGB(0, 0, 0)
@@ -125,40 +127,120 @@ local function createDrawingRenderer()
     tracer.Transparency = 1
     tracer.Visible = false
 
+    local bx, by, bw, bh, bvis, bcol
+    local hx, hy, hh, hfrac, hcol, hvis, hbgx, hbgy, hbgh, hbgvis
+    local ntext, nx, ny, ncol, nvis
+    local dtext, dx, dy, dcol, dvis
+    local tfx, tfy, ttx, tty, tcol, tvis
+
     return {
         kind = "drawing",
         setBox = function(color, x, y, w, h, visible)
-            box.Color = color
-            box.Position = Vector2.new(x, y)
-            box.Size = Vector2.new(w, h)
-            box.Visible = visible
+            if not visible then
+                if bvis ~= false then box.Visible = false bvis = false end
+                return
+            end
+            if bvis ~= true then box.Visible = true bvis = true end
+            if x ~= bx or y ~= by then
+                box.Position = Vector2.new(x, y)
+                bx, by = x, y
+            end
+            if w ~= bw or h ~= bh then
+                box.Size = Vector2.new(w, h)
+                bw, bh = w, h
+            end
+            if color ~= bcol then
+                box.Color = color
+                bcol = color
+            end
         end,
         setHealth = function(color, x, y, w, h, frac, visible)
-            healthBg.Position = Vector2.new(x, y)
-            healthBg.Size = Vector2.new(w, h)
-            healthBg.Visible = visible
-            healthFill.Color = color
-            healthFill.Position = Vector2.new(x, y + h * (1 - frac))
-            healthFill.Size = Vector2.new(w, math.max(1, h * frac))
-            healthFill.Visible = visible
+            if not visible then
+                if hvis ~= false then
+                    healthBg.Visible = false
+                    healthFill.Visible = false
+                    hvis = false
+                end
+                return
+            end
+            if hvis ~= true then
+                healthBg.Visible = true
+                healthFill.Visible = true
+                hvis = true
+            end
+            if x ~= hbgx or y ~= hbgy or h ~= hbgh then
+                healthBg.Position = Vector2.new(x, y)
+                healthBg.Size = Vector2.new(w, h)
+                hbgx, hbgy, hbgh = x, y, h
+            end
+            local fy = y + h * (1 - frac)
+            local fh = math.max(1, h * frac)
+            if x ~= hx or fy ~= hy or fh ~= hh then
+                healthFill.Position = Vector2.new(x, fy)
+                healthFill.Size = Vector2.new(w, fh)
+                hx, hy, hh = x, fy, fh
+            end
+            if color ~= hcol then
+                healthFill.Color = color
+                hcol = color
+            end
         end,
         setName = function(text, x, y, color, visible)
-            nameText.Text = text
-            nameText.Position = Vector2.new(x, y)
-            nameText.Color = color
-            nameText.Visible = visible
+            if not visible then
+                if nvis ~= false then nameText.Visible = false nvis = false end
+                return
+            end
+            if nvis ~= true then nameText.Visible = true nvis = true end
+            if text ~= ntext then
+                nameText.Text = text
+                ntext = text
+            end
+            if x ~= nx or y ~= ny then
+                nameText.Position = Vector2.new(x, y)
+                nx, ny = x, y
+            end
+            if color ~= ncol then
+                nameText.Color = color
+                ncol = color
+            end
         end,
         setDistance = function(text, x, y, color, visible)
-            distText.Text = text
-            distText.Position = Vector2.new(x, y)
-            distText.Color = color
-            distText.Visible = visible
+            if not visible then
+                if dvis ~= false then distText.Visible = false dvis = false end
+                return
+            end
+            if dvis ~= true then distText.Visible = true dvis = true end
+            if text ~= dtext then
+                distText.Text = text
+                dtext = text
+            end
+            if x ~= dx or y ~= dy then
+                distText.Position = Vector2.new(x, y)
+                dx, dy = x, y
+            end
+            if color ~= dcol then
+                distText.Color = color
+                dcol = color
+            end
         end,
         setTracer = function(from, to, color, visible)
-            tracer.From = from
-            tracer.To = to
-            tracer.Color = color
-            tracer.Visible = visible
+            if not visible then
+                if tvis ~= false then tracer.Visible = false tvis = false end
+                return
+            end
+            if tvis ~= true then tracer.Visible = true tvis = true end
+            if from.X ~= tfx or from.Y ~= tfy then
+                tracer.From = from
+                tfx, tfy = from.X, from.Y
+            end
+            if to.X ~= ttx or to.Y ~= tty then
+                tracer.To = to
+                ttx, tty = to.X, to.Y
+            end
+            if color ~= tcol then
+                tracer.Color = color
+                tcol = color
+            end
         end,
         destroy = function()
             box:Remove()
@@ -248,47 +330,140 @@ local function createFrameRenderer()
     tracer.ZIndex = 1
     tracer.Parent = parent
 
+    local bx, by, bw, bh, bvis, bcol
+    local hx, hy, hw, hh, hfrac, hcol, hvis
+    local ntext, nx, ny, ncol, nvis
+    local dtext, dx, dy, dcol, dvis
+    local tpx, tpy, tlen, trot, tcol, tvis
+
+    local function setVis(frame, current, desired)
+        if current ~= desired then
+            frame.Visible = desired
+            return desired
+        end
+        return current
+    end
+
     return {
         kind = "frame",
         setBox = function(color, x, y, w, h, visible)
-            boxFrame.Position = UDim2.fromOffset(math.floor(x), math.floor(y))
-            boxFrame.Size = UDim2.fromOffset(math.max(1, math.floor(w)), math.max(1, math.floor(h)))
-            boxStroke.Color = color
-            boxFrame.Visible = visible
-        end,
-        setHealth = function(color, x, y, w, h, frac, visible)
-            healthBg.Position = UDim2.fromOffset(math.floor(x), math.floor(y))
-            healthBg.Size = UDim2.fromOffset(math.max(1, math.floor(w)), math.max(1, math.floor(h)))
-            healthBg.Visible = visible
-            healthFill.BackgroundColor3 = color
-            healthFill.Position = UDim2.fromOffset(math.floor(x), math.floor(y + h * (1 - frac)))
-            healthFill.Size = UDim2.fromOffset(math.max(1, math.floor(w)), math.max(1, math.floor(h * frac)))
-            healthFill.Visible = visible
-        end,
-        setName = function(text, x, y, color, visible)
-            nameLabel.Text = text
-            nameLabel.Position = UDim2.fromOffset(math.floor(x - 100), math.floor(y))
-            nameLabel.TextColor3 = color
-            nameLabel.Visible = visible
-        end,
-        setDistance = function(text, x, y, color, visible)
-            distLabel.Text = text
-            distLabel.Position = UDim2.fromOffset(math.floor(x - 60), math.floor(y))
-            distLabel.TextColor3 = color
-            distLabel.Visible = visible
-        end,
-        setTracer = function(from, to, color, visible)
-            local dx, dy = to.X - from.X, to.Y - from.Y
-            local len = math.sqrt(dx * dx + dy * dy)
-            if len < 1 then
-                tracer.Visible = false
+            if not visible then
+                bvis = setVis(boxFrame, bvis, false)
                 return
             end
-            tracer.Position = UDim2.fromOffset(math.floor((from.X + to.X) * 0.5), math.floor((from.Y + to.Y) * 0.5))
-            tracer.Size = UDim2.fromOffset(math.floor(len), 2)
-            tracer.Rotation = math.deg(math.atan2(dy, dx))
-            tracer.BackgroundColor3 = color
-            tracer.Visible = visible
+            bvis = setVis(boxFrame, bvis, true)
+            if x ~= bx or y ~= by then
+                boxFrame.Position = UDim2.fromOffset(x, y)
+                bx, by = x, y
+            end
+            if w ~= bw or h ~= bh then
+                boxFrame.Size = UDim2.fromOffset(w, h)
+                bw, bh = w, h
+            end
+            if color ~= bcol then
+                boxStroke.Color = color
+                bcol = color
+            end
+        end,
+        setHealth = function(color, x, y, w, h, frac, visible)
+            if not visible then
+                if hvis ~= false then
+                    healthBg.Visible = false
+                    healthFill.Visible = false
+                    hvis = false
+                end
+                return
+            end
+            if hvis ~= true then
+                healthBg.Visible = true
+                healthFill.Visible = true
+                hvis = true
+            end
+            if x ~= hx or y ~= hy or h ~= hh then
+                healthBg.Position = UDim2.fromOffset(x, y)
+                healthBg.Size = UDim2.fromOffset(w, h)
+                hx, hy, hh = x, y, h
+            end
+            if color ~= hcol then
+                healthFill.BackgroundColor3 = color
+                hcol = color
+            end
+            if x ~= hx or y ~= hy or frac ~= hfrac then
+                local fy = math.floor(y + h * (1 - frac))
+                local fh = math.max(1, math.floor(h * frac))
+                healthFill.Position = UDim2.fromOffset(x, fy)
+                healthFill.Size = UDim2.fromOffset(w, fh)
+                hfrac = frac
+            end
+        end,
+        setName = function(text, x, y, color, visible)
+            if not visible then
+                nvis = setVis(nameLabel, nvis, false)
+                return
+            end
+            nvis = setVis(nameLabel, nvis, true)
+            if text ~= ntext then
+                nameLabel.Text = text
+                ntext = text
+            end
+            local px, py = math.floor(x - 100), math.floor(y)
+            if px ~= nx or py ~= ny then
+                nameLabel.Position = UDim2.fromOffset(px, py)
+                nx, ny = px, py
+            end
+            if color ~= ncol then
+                nameLabel.TextColor3 = color
+                ncol = color
+            end
+        end,
+        setDistance = function(text, x, y, color, visible)
+            if not visible then
+                dvis = setVis(distLabel, dvis, false)
+                return
+            end
+            dvis = setVis(distLabel, dvis, true)
+            if text ~= dtext then
+                distLabel.Text = text
+                dtext = text
+            end
+            local px, py = math.floor(x - 60), math.floor(y)
+            if px ~= dx or py ~= dy then
+                distLabel.Position = UDim2.fromOffset(px, py)
+                dx, dy = px, py
+            end
+            if color ~= dcol then
+                distLabel.TextColor3 = color
+                dcol = color
+            end
+        end,
+        setTracer = function(from, to, color, visible)
+            if not visible then
+                tvis = setVis(tracer, tvis, false)
+                return
+            end
+            local dx2, dy2 = to.X - from.X, to.Y - from.Y
+            local len = math.sqrt(dx2 * dx2 + dy2 * dy2)
+            if len < 1 then
+                tvis = setVis(tracer, tvis, false)
+                return
+            end
+            tvis = setVis(tracer, tvis, true)
+            local px = math.floor((from.X + to.X) * 0.5)
+            local py = math.floor((from.Y + to.Y) * 0.5)
+            local rot = math.deg(math.atan2(dy2, dx2))
+            if px ~= tpx or py ~= tpy then
+                tracer.Position = UDim2.fromOffset(px, py)
+                tpx, tpy = px, py
+            end
+            if len ~= tlen or rot ~= trot then
+                tracer.Size = UDim2.fromOffset(math.floor(len), 2)
+                tracer.Rotation = rot
+                tlen, trot = len, rot
+            end
+            if color ~= tcol then
+                tracer.BackgroundColor3 = color
+                tcol = color
+            end
         end,
         destroy = function()
             boxFrame:Destroy()
@@ -316,16 +491,19 @@ local function createRenderer()
     return createFrameRenderer()
 end
 
--- Per-player render state ----------------------------------------------------------------------------------------------
+-- Per-player state -----------------------------------------------------------------------------------------------------
 local states = {}
 
 local function hideAll(st)
-    if not st then return end
-    st.r.setBox(st.r.color, 0, 0, 0, 0, false)
-    st.r.setHealth(st.r.color, 0, 0, 0, 0, 1, false)
-    st.r.setName("", 0, 0, st.r.color, false)
-    st.r.setDistance("", 0, 0, st.r.color, false)
-    st.r.setTracer(Vector2.new(), Vector2.new(), st.r.color, false)
+    local r = st.r
+    if st.drawn then
+        r.setBox(st.color, 0, 0, 0, 0, false)
+        r.setHealth(st.color, 0, 0, 0, 0, 1, false)
+        r.setName("", 0, 0, st.color, false)
+        r.setDistance("", 0, 0, st.color, false)
+        r.setTracer(Vector2.new(), Vector2.new(), st.color, false)
+        st.drawn = false
+    end
 end
 
 local function destroyState(plr)
@@ -339,138 +517,188 @@ end
 Players.PlayerRemoving:Connect(destroyState)
 
 local function healthColor(frac)
-    -- red at 0 -> green at 1
     return Color3.fromRGB(math.floor(255 * (1 - frac)), math.floor(200 * frac) + 55, 60)
 end
+
+local function refreshChar(st, char)
+    st.char = char
+    st.hum = nil
+    st.head = nil
+    st.root = nil
+    st.topOffset = nil
+    st.botOffset = nil
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local head = char:FindFirstChild("Head")
+    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    st.hum, st.head, st.root = hum, head, root
+    if head then
+        st.topOffset = Vector3.new(0, head.Size.Y * 0.5 + 0.2, 0)
+    end
+    if root and hum then
+        st.botOffset = Vector3.new(0, root.Size.Y * 0.5 + math.max(hum.HipHeight or 0, 2), 0)
+    end
+end
+
+local function ensureParts(st, char)
+    local dirty = false
+    if not st.hum or st.hum.Parent ~= char then
+        st.hum = char:FindFirstChildOfClass("Humanoid")
+        dirty = true
+    end
+    if not st.head or st.head.Parent ~= char then
+        st.head = char:FindFirstChild("Head")
+        dirty = true
+    end
+    if not st.root or st.root.Parent ~= char then
+        st.root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+        dirty = true
+    end
+    if dirty then
+        if st.head then st.topOffset = Vector3.new(0, st.head.Size.Y * 0.5 + 0.2, 0) end
+        if st.root and st.hum then
+            st.botOffset = Vector3.new(0, st.root.Size.Y * 0.5 + math.max(st.hum.HipHeight or 0, 2), 0)
+        end
+    end
+end
+
+local frame = 0
+local cleared = true
+local WHITE = Color3.fromRGB(255, 255, 255)
 
 local function render()
     local cam = Workspace.CurrentCamera
     if not cam then return end
 
     if not Cfg.Enabled or Library.Unloaded then
-        for _, st in pairs(states) do hideAll(st) end
+        if not cleared then
+            for _, st in pairs(states) do hideAll(st) end
+            cleared = true
+        end
         return
     end
+    cleared = false
 
+    frame += 1
     local vp = cam.ViewportSize
-    local camPos = cam.CFrame.Position
-    local seen = {}
+    local camCF = cam.CFrame
+    local camPos = camCF.Position
+    local lpTeam = LocalPlayer.Team
+    local maxDist = Cfg.MaxDistance
+    local teamCheck = Cfg.TeamCheck
+    local showBox, showHealth = Cfg.Box, Cfg.Health
+    local showName, showDist, showTracer = Cfg.Name, Cfg.Distance, Cfg.Tracer
+    local healthColorOn, teamColorOn = Cfg.HealthColor, Cfg.TeamColor
 
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer then
             local char = plr.Character
-            local hidden = false
-
-            if char and Cfg.TeamCheck and plr.Team ~= nil and plr.Team == LocalPlayer.Team then
-                hidden = true
-            end
-
-            local hum, root, bbCF, bbSize, dist
-            if not hidden and char then
-                hum = char:FindFirstChildOfClass("Humanoid")
-                root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
-                if hum and root and hum.Health > 0 then
-                    local ok, cf, size = pcall(char.GetBoundingBox, char)
-                    if ok and cf and size then
-                        bbCF, bbSize = cf, size
-                        dist = (root.Position - camPos).Magnitude
-                        if dist > Cfg.MaxDistance then
-                            hidden = true
-                        end
-                    else
-                        hidden = true
-                    end
-                else
-                    hidden = true
-                end
-            else
-                hidden = true
-            end
-
             local st = states[plr]
-            if hidden or not bbCF then
-                if st then hideAll(st) end
-            else
-                local hx, hy, hz = bbSize.X * 0.5, bbSize.Y * 0.5, bbSize.Z * 0.5
-                local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
-                local behind = false
-                for ix = -1, 1, 2 do
-                    for iy = -1, 1, 2 do
-                        for iz = -1, 1, 2 do
-                            local world = (bbCF * CFrame.new(hx * ix, hy * iy, hz * iz)).Position
-                            local rel = cam.CFrame:PointToObjectSpace(world)
-                            if rel.Z >= 0 then
-                                behind = true
-                            else
-                                local sp = cam:WorldToViewportPoint(world)
-                                if sp.X < minX then minX = sp.X end
-                                if sp.Y < minY then minY = sp.Y end
-                                if sp.X > maxX then maxX = sp.X end
-                                if sp.Y > maxY then maxY = sp.Y end
+            if st and st.char ~= char then
+                refreshChar(st, char)
+            end
+
+            local drawn = false
+            local hideNow = char == nil
+            if not hideNow and teamCheck and lpTeam ~= nil and plr.Team == lpTeam then
+                hideNow = true
+            end
+
+            if not hideNow then
+                if not st then
+                    st = { r = createRenderer(), char = nil, drawn = false, color = WHITE }
+                    states[plr] = st
+                    refreshChar(st, char)
+                elseif st.char ~= char then
+                    refreshChar(st, char)
+                end
+
+                local hum, head, root = st.hum, st.head, st.root
+                if not hum or hum.Parent ~= char or not head or head.Parent ~= char or not root or root.Parent ~= char then
+                    ensureParts(st, char)
+                    hum, head, root = st.hum, st.head, st.root
+                end
+
+                if hum and head and root and hum.Health > 0 and st.topOffset and st.botOffset then
+                    local rootPos = root.Position
+                    local dx, dy, dz = rootPos.X - camPos.X, rootPos.Y - camPos.Y, rootPos.Z - camPos.Z
+                    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+                    if dist <= maxDist then
+                        local topWorld = head.Position + st.topOffset
+                        local botWorld = rootPos - st.botOffset
+                        local relTop = camCF:PointToObjectSpace(topWorld)
+                        local relBot = camCF:PointToObjectSpace(botWorld)
+
+                        if relTop.Z < 0 and relBot.Z < 0 then
+                            local topPos = cam:WorldToViewportPoint(topWorld)
+                            local botPos = cam:WorldToViewportPoint(botWorld)
+                            local h = botPos.Y - topPos.Y
+                            local w = h * 0.52
+                            if h > 2 and w > 2 then
+                                local minX = math.floor(topPos.X - w * 0.5 + 0.5)
+                                local minY = math.floor(topPos.Y + 0.5)
+                                local boxW = math.max(1, math.floor(w + 0.5))
+                                local boxH = math.max(1, math.floor(h + 0.5))
+                                if minX < vp.X and minX + boxW > 0 and minY < vp.Y and minY + boxH > 0 then
+                                    local frac = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
+                                    local color = WHITE
+                                    if teamColorOn and plr.Team and plr.Team.TeamColor then
+                                        color = plr.Team.TeamColor.Color
+                                    elseif healthColorOn then
+                                        color = healthColor(frac)
+                                    end
+                                    st.color = color
+                                    local r = st.r
+                                    local cx = math.floor(minX + boxW * 0.5)
+
+                                    if showBox then
+                                        r.setBox(color, minX, minY, boxW, boxH, true)
+                                    else
+                                        r.setBox(color, 0, 0, 0, 0, false)
+                                    end
+
+                                    if showHealth then
+                                        r.setHealth(healthColor(frac), minX - 6, minY, 3, boxH, frac, true)
+                                    else
+                                        r.setHealth(color, 0, 0, 0, 0, 1, false)
+                                    end
+
+                                    if showName then
+                                        r.setName(plr.DisplayName, cx, minY - 18, color, true)
+                                    else
+                                        r.setName("", 0, 0, color, false)
+                                    end
+
+                                    if showDist then
+                                        r.setDistance(string.format("%d studs", math.floor(dist + 0.5)), cx, minY + boxH + 3, color, true)
+                                    else
+                                        r.setDistance("", 0, 0, color, false)
+                                    end
+
+                                    if showTracer then
+                                        r.setTracer(Vector2.new(vp.X * 0.5, vp.Y), Vector2.new(cx, minY + boxH), color, true)
+                                    else
+                                        r.setTracer(Vector2.new(), Vector2.new(), color, false)
+                                    end
+
+                                    st.stamp = frame
+                                    st.drawn = true
+                                    drawn = true
+                                end
                             end
                         end
                     end
                 end
 
-                local w, h = maxX - minX, maxY - minY
-                if behind or w <= 0 or h <= 0 or w > vp.X * 2 or h > vp.Y * 2 then
-                    if st then hideAll(st) end
-                else
-                    if not st then
-                        st = { r = createRenderer() }
-                        states[plr] = st
-                    end
-                    seen[plr] = true
-
-                    local frac = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
-                    local color = Color3.fromRGB(255, 255, 255)
-                    if Cfg.TeamColor and plr.Team and plr.Team.TeamColor then
-                        color = plr.Team.TeamColor.Color
-                    elseif Cfg.HealthColor then
-                        color = healthColor(frac)
-                    end
-                    st.r.color = color
-
-                    local r = st.r
-                    if Cfg.Box then
-                        r.setBox(color, minX, minY, w, h, true)
-                    else
-                        r.setBox(color, 0, 0, 0, 0, false)
-                    end
-
-                    if Cfg.Health then
-                        local barW = 3
-                        local barX = minX - 6
-                        r.setHealth(healthColor(frac), barX, minY, barW, h, frac, true)
-                    else
-                        r.setHealth(color, 0, 0, 0, 0, 1, false)
-                    end
-
-                    if Cfg.Name then
-                        r.setName(plr.DisplayName, minX + w * 0.5, minY - 18, color, true)
-                    else
-                        r.setName("", 0, 0, color, false)
-                    end
-
-                    if Cfg.Distance then
-                        r.setDistance(string.format("%d studs", math.floor(dist + 0.5)), minX + w * 0.5, maxY + 3, color, true)
-                    else
-                        r.setDistance("", 0, 0, color, false)
-                    end
-
-                    if Cfg.Tracer then
-                        r.setTracer(Vector2.new(vp.X * 0.5, vp.Y), Vector2.new(minX + w * 0.5, maxY), color, true)
-                    else
-                        r.setTracer(Vector2.new(), Vector2.new(), color, false)
-                    end
+                if not drawn and st.drawn then
+                    hideAll(st)
+                end
+            else
+                if st and st.drawn then
+                    hideAll(st)
                 end
             end
-        end
-    end
-
-    for plr, st in pairs(states) do
-        if not seen[plr] then
-            hideAll(st)
         end
     end
 end
