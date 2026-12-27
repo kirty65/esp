@@ -12,19 +12,21 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/kirty65/esp/main/esp.
 
 ## How it works
 
-No game-specific offsets.
+No game-specific offsets. Works across PvP, prop hide-and-seek and NPC hunt games.
 
-- **Box on the player only** — built from the rig's body parts (Head, Torso / UpperTorso / LowerTorso, arms, legs, hands, feet), direct children of the Character. Tool handles, accessories, slap gloves and effect parts are never included, so the box does not swallow held items or grow with them.
-- **Prop / Hide-and-Seek detection** — if a player has no living humanoid rig (morphed prop), the script boxes the character model itself or scans top-level Workspace models/parts for one named after the player or carrying a `Player` / `UserId` / `Owner` / `Character` attribute (throttled, max once every 2 s per player). Prop targets are boxed in orange and labelled `[prop]`.
-- **Team check** — compares `Player.Team` with the local player's team; falls back to a `Team` attribute when Team objects are not used.
+- **Box on the player only** — built from the rig's body parts (Head, Torso / UpperTorso / LowerTorso, arms, legs, hands, feet), direct children of the Character, with a bounded descendant scan for wrapped rigs. Tool handles, accessories, slap gloves and effect parts are never included. Custom rigs without standard part names fall back to every non-Tool/non-Accessory BasePart in the model.
+- **Auto reset** — the cached Humanoid, rig parts and morph bounds re-resolve once a second; `CharacterAdded` / `CharacterRemoving` clear stale state instantly; a destroyed fallback ScreenGui rebuilds its renderers automatically. Toggle under **Auto reset** (default on), and a **Reset ESP** button rebuilds every renderer on demand.
+- **Prop / Hide-and-Seek detection** — players with no living Humanoid rig are matched to morphed props by name (`Name` / `DisplayName` / `UserId`), attributes (`Player`, `UserId`, `Owner`, `OwnerId`, `Character`, `Plr`, `PlayerName`, `PlayerUserId`, `MorphedPlayer`, `PropOwner`), tags, or child value objects (`StringValue` / `ObjectValue` / `IntValue` etc. named Player / Owner / UserId / Character). Scan is a bounded depth-3 BFS (450 nodes, throttled to once every 2 s per player). Actors are boxed orange and labelled `[prop]`; if no linked prop is found, the character model itself (if it has parts) is boxed. If the Humanoid stays alive while the rig is swapped for a prop, the whole-model fallback boxes it. Dead characters are not boxed.
+- **NPCs** — toggle **NPCs (live + prop)** (default on). Tracks up to the nearest 36 non-player Humanoid NPCs (violet, `[npc]`) plus prop-form NPCs carrying `NPC` / `IsNPC` / `AI` / `IsAI` / `Hunter` / `Seeker` attributes or `NPC` / `AI` / `Hunter` / `Seeker` / `Hider` / `Monster` tags (pink, `[npc prop]`). NPC scan is a bounded BFS (500 nodes, every 2 s).
+- **Team check** — compares `Player.Team` with the local player's team when both have one; falls back to `Team` and `TeamColor` attributes. Local player is excluded by `UserId`.
 - **Visuals** — Box, health bar (red → green), DisplayName, distance in studs, tracer, health colouring, team colouring, max distance slider.
 
 ## Perf
 
-- Body-part list cached per character; world AABB computed from cached parts and projected as 8 corners.
+- Body-part / rig list cached per target; world AABB computed from cached parts and projected as 8 corners.
 - Drawing property writes dirty-checked (only changed rounded values), same on the frame fallback.
 - Distance string cached per integer stud.
 - FPS cap dropdown: `30 FPS` / `60 FPS` / `120 FPS` (default 60).
-- Hide pass only touches drawn states; disabled loop allocates nothing.
+- Nearest-NPC cap, bounded prop/NPC scans, hide pass only touches drawn states; disabled loop allocates nothing.
 
-Uses the executor's `Drawing` API when available, otherwise falls back to ScreenGui frames. Cleans up drawings/frames when players leave or `Library:Unload()` runs.
+Uses the executor's `Drawing` API when available, otherwise falls back to ScreenGui frames. Cleans up drawings/frames and connections when players leave or `Library:Unload()` runs.
