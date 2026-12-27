@@ -1,7 +1,7 @@
 --[[
     esp.lua — universal ESP add-on for gui-library (iOS 26 liquid glass UI).
-    No game-specific offsets: reads Character, Humanoid, Head, HumanoidRootPart
-    and the active Camera, so it works in any Roblox place.
+    No game-specific offsets: reads Character body parts, Humanoid and the active
+    Camera, so it works in any Roblox place.
 
     Load:
         loadstring(game:HttpGet("https://raw.githubusercontent.com/kirty65/esp/main/esp.lua"))()
@@ -9,9 +9,16 @@
     Requires gui-library (fetched below from its own repo, never modified):
         https://raw.githubusercontent.com/kirty65/gui-library/main/gui_library.lua
 
-    Perf: no per-frame GetBoundingBox scan, per-player part cache, dirty-checked
-    renderer setters (Drawing properties are only written when a value actually
-    changes), integer-rounded coordinates, hide pass only touches stale states.
+    Box fix: the box is built only from the rig's body parts (Head, Torso /
+    UpperTorso / LowerTorso, arms, legs, hands, feet). Tools, accessories and
+    slap/effect handles are never included, so the box stays on the player.
+    Prop / Hide-and-Seek detection: if a player has no live humanoid rig, the
+    script looks for a morphed prop model (name or Player/UserId attribute match)
+    or uses the character model itself, and boxes that instead.
+
+    Perf: body-part cache per character, world-AABB -> 8 projected corners,
+    dirty-checked Drawing setters, distance-string cache, FPS cap, throttled
+    prop scan (max once every 2 s per player).
 ]]
 
 local REPO = "https://raw.githubusercontent.com/kirty65/gui-library/main/"
@@ -32,9 +39,38 @@ local Cfg = {
     Name = true,
     Distance = true,
     Tracer = false,
+    DetectProps = true,
     MaxDistance = 1000,
     HealthColor = false,
     TeamColor = false,
+    UpdateFPS = 60,
+}
+
+local PROP_COLOR = Color3.fromRGB(255, 159, 10)
+
+-- Body part whitelist (R6 + R15). Direct children of the Character only, so
+-- Tool handles, accessories and effect parts are excluded by construction.
+local BODY_NAMES = {
+    Head = true,
+    Torso = true,
+    ["Left Arm"] = true,
+    ["Right Arm"] = true,
+    ["Left Leg"] = true,
+    ["Right Leg"] = true,
+    UpperTorso = true,
+    LowerTorso = true,
+    LeftUpperArm = true,
+    LeftLowerArm = true,
+    LeftHand = true,
+    RightUpperArm = true,
+    RightLowerArm = true,
+    RightHand = true,
+    LeftUpperLeg = true,
+    LeftLowerLeg = true,
+    LeftFoot = true,
+    RightUpperLeg = true,
+    RightLowerLeg = true,
+    RightFoot = true,
 }
 
 -- UI -------------------------------------------------------------------------------------------------------------------
@@ -66,12 +102,18 @@ Main:AddToggle("ESP_Health", { Text = "Health bar", Default = true }):OnChanged(
 Main:AddToggle("ESP_Name", { Text = "Name", Default = true }):OnChanged(function(v) Cfg.Name = v == true end)
 Main:AddToggle("ESP_Distance", { Text = "Distance", Default = true }):OnChanged(function(v) Cfg.Distance = v == true end)
 Main:AddToggle("ESP_Tracer", { Text = "Tracer", Default = false }):OnChanged(function(v) Cfg.Tracer = v == true end)
+Main:AddToggle("ESP_Props", { Text = "Detect prop forms", Default = true }):OnChanged(function(v) Cfg.DetectProps = v == true end)
 
 Visuals:AddToggle("ESP_HealthColor", { Text = "Health colouring", Default = false }):OnChanged(function(v) Cfg.HealthColor = v == true end)
 Visuals:AddToggle("ESP_TeamColor", { Text = "Team colouring", Default = false }):OnChanged(function(v) Cfg.TeamColor = v == true end)
 
 Extra:AddSlider("ESP_MaxDistance", { Text = "Max distance", Default = 1000, Min = 50, Max = 5000, Rounding = 0, Suffix = " studs" })
     :OnChanged(function(v) Cfg.MaxDistance = tonumber(v) or 1000 end)
+Extra:AddDropdown("ESP_FPS", { Text = "Update rate", Values = { "30 FPS", "60 FPS", "120 FPS" }, Default = "60 FPS" })
+    :OnChanged(function(v)
+        local n = tonumber(tostring(v):match("%d+")) or 60
+        Cfg.UpdateFPS = math.clamp(n, 10, 240)
+    end)
 
 -- Renderer backends ----------------------------------------------------------------------------------------------------
 -- Every setter is dirty-checked: Drawing property writes cross into C++ and are
@@ -128,7 +170,7 @@ local function createDrawingRenderer()
     tracer.Visible = false
 
     local bx, by, bw, bh, bvis, bcol
-    local hx, hy, hh, hfrac, hcol, hvis, hbgx, hbgy, hbgh, hbgvis
+    local hx, hy, hh, hcol, hvis, hbgx, hbgy, hbgh
     local ntext, nx, ny, ncol, nvis
     local dtext, dx, dy, dcol, dvis
     local tfx, tfy, ttx, tty, tcol, tvis
@@ -331,7 +373,7 @@ local function createFrameRenderer()
     tracer.Parent = parent
 
     local bx, by, bw, bh, bvis, bcol
-    local hx, hy, hw, hh, hfrac, hcol, hvis
+    local hx, hy, hh, hfrac, hcol, hvis
     local ntext, nx, ny, ncol, nvis
     local dtext, dx, dy, dcol, dvis
     local tpx, tpy, tlen, trot, tcol, tvis
@@ -520,53 +562,146 @@ local function healthColor(frac)
     return Color3.fromRGB(math.floor(255 * (1 - frac)), math.floor(200 * frac) + 55, 60)
 end
 
+-- Body-part resolution: direct BasePart children whose name is in BODY_NAMES.
+-- HumanoidRootPart is only used when no torso/limb parts exist.
+local function resolveBody(char)
+    local parts = {}
+    local root = nil
+    local hasBody = false
+    for _, d in ipairs(char:GetChildren()) do
+        if d:IsA("BasePart") then
+            if BODY_NAMES[d.Name] then
+                table.insert(parts, d)
+                hasBody = true
+            elseif d.Name == "HumanoidRootPart" then
+                root = d
+            end
+        end
+    end
+    if not root then root = char.PrimaryPart end
+    if #parts == 0 and root then
+        parts[1] = root
+    end
+    return parts, root or parts[1]
+end
+
+-- Prop lookup for Hide-and-Seek style morphs: a model/part named after the
+-- player or carrying a Player / UserId / Owner / Character attribute.
+local function matchesPlayer(inst, plr, uid)
+    local a = inst:GetAttribute("Player") or inst:GetAttribute("UserId") or inst:GetAttribute("Owner") or inst:GetAttribute("Character")
+    if a ~= nil then
+        if a == plr or tostring(a) == uid or a == plr.Name or a == plr.DisplayName then
+            return true
+        end
+    end
+    local n = inst.Name
+    if n == plr.Name or n == plr.DisplayName or n == uid then
+        return true
+    end
+    return false
+end
+
+local function scanProp(plr)
+    local uid = tostring(plr.UserId)
+    local ok, found = pcall(function()
+        for _, m in ipairs(Workspace:GetChildren()) do
+            if m ~= LocalPlayer.Character and (m:IsA("Model") or m:IsA("BasePart")) then
+                if matchesPlayer(m, plr, uid) then return m end
+                if m:IsA("Model") or m:IsA("Folder") then
+                    local n = 0
+                    for _, c in ipairs(m:GetChildren()) do
+                        n += 1
+                        if n > 120 then break end
+                        if (c:IsA("Model") or c:IsA("BasePart")) and matchesPlayer(c, plr, uid) then
+                            return c
+                        end
+                    end
+                end
+            end
+        end
+        return nil
+    end)
+    if ok then return found end
+    return nil
+end
+
+local function propBounds(prop, st)
+    -- Returns part/pivot position + half extents for a morphed prop target.
+    if prop:IsA("BasePart") then
+        return prop.Position, prop.Size * 0.5
+    end
+    if st.propSize == nil then
+        local ok, cf, size = pcall(prop.GetBoundingBox, prop)
+        if ok and cf and size then
+            st.propSize = size
+        else
+            st.propSize = Vector3.new(4, 4, 4)
+        end
+    end
+    local pivot = prop.PrimaryPart or prop:FindFirstChildWhichIsA("BasePart")
+    if not pivot then return nil end
+    return pivot.Position, st.propSize * 0.5
+end
+
 local function refreshChar(st, char)
     st.char = char
     st.hum = nil
-    st.head = nil
+    st.parts = nil
     st.root = nil
-    st.topOffset = nil
-    st.botOffset = nil
+    st.prop = nil
+    st.propSize = nil
+    st.isProp = false
+    st.partsCheckAt = 0
     if not char then return end
     local hum = char:FindFirstChildOfClass("Humanoid")
-    local head = char:FindFirstChild("Head")
-    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
-    st.hum, st.head, st.root = hum, head, root
-    if head then
-        st.topOffset = Vector3.new(0, head.Size.Y * 0.5 + 0.2, 0)
-    end
-    if root and hum then
-        st.botOffset = Vector3.new(0, root.Size.Y * 0.5 + math.max(hum.HipHeight or 0, 2), 0)
-    end
+    st.hum = hum
+    local parts, root = resolveBody(char)
+    st.parts = parts
+    st.root = root
 end
 
-local function ensureParts(st, char)
-    local dirty = false
-    if not st.hum or st.hum.Parent ~= char then
-        st.hum = char:FindFirstChildOfClass("Humanoid")
-        dirty = true
+-- World AABB from the cached body parts, converted to 8 corners.
+local function bodyAABB(st)
+    local parts = st.parts
+    if not parts or #parts == 0 then return nil end
+    local first = parts[1]
+    if first.Parent == nil then return nil end
+
+    local minX, minY, minZ = math.huge, math.huge, math.huge
+    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+    local ok = true
+    for i = 1, #parts do
+        local p = parts[i]
+        if p.Parent == nil then ok = false break end
+        local pos = p.Position
+        local half = p.Size * 0.5
+        local x0, x1 = pos.X - half.X, pos.X + half.X
+        local y0, y1 = pos.Y - half.Y, pos.Y + half.Y
+        local z0, z1 = pos.Z - half.Z, pos.Z + half.Z
+        if x0 < minX then minX = x0 end
+        if x1 > maxX then maxX = x1 end
+        if y0 < minY then minY = y0 end
+        if y1 > maxY then maxY = y1 end
+        if z0 < minZ then minZ = z0 end
+        if z1 > maxZ then maxZ = z1 end
     end
-    if not st.head or st.head.Parent ~= char then
-        st.head = char:FindFirstChild("Head")
-        dirty = true
-    end
-    if not st.root or st.root.Parent ~= char then
-        st.root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
-        dirty = true
-    end
-    if dirty then
-        if st.head then st.topOffset = Vector3.new(0, st.head.Size.Y * 0.5 + 0.2, 0) end
-        if st.root and st.hum then
-            st.botOffset = Vector3.new(0, st.root.Size.Y * 0.5 + math.max(st.hum.HipHeight or 0, 2), 0)
-        end
-    end
+    if not ok then return nil end
+    return minX, minY, minZ, maxX, maxY, maxZ
 end
 
 local frame = 0
 local cleared = true
+local lastTick = 0
 local WHITE = Color3.fromRGB(255, 255, 255)
 
 local function render()
+    local now = os.clock()
+    local interval = 1 / math.max(10, Cfg.UpdateFPS)
+    if now - lastTick < interval - 0.0005 and not (not Cfg.Enabled or Library.Unloaded) then
+        return
+    end
+    lastTick = now
+
     local cam = Workspace.CurrentCamera
     if not cam then return end
 
@@ -584,118 +719,206 @@ local function render()
     local camCF = cam.CFrame
     local camPos = camCF.Position
     local lpTeam = LocalPlayer.Team
+    local lpId = LocalPlayer.UserId
     local maxDist = Cfg.MaxDistance
     local teamCheck = Cfg.TeamCheck
+    local detectProps = Cfg.DetectProps
     local showBox, showHealth = Cfg.Box, Cfg.Health
     local showName, showDist, showTracer = Cfg.Name, Cfg.Distance, Cfg.Tracer
     local healthColorOn, teamColorOn = Cfg.HealthColor, Cfg.TeamColor
+    local nowScan = now
 
     for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer then
-            local char = plr.Character
+        if plr.UserId ~= lpId then
             local st = states[plr]
-            if st and st.char ~= char then
+            local hidden = false
+
+            -- Team check: Team object, or Team attribute fallback.
+            if teamCheck then
+                local pTeam = plr.Team
+                if pTeam ~= nil and lpTeam ~= nil then
+                    if pTeam == lpTeam then hidden = true end
+                else
+                    local a, b = plr:GetAttribute("Team"), LocalPlayer:GetAttribute("Team")
+                    if a ~= nil and a == b then hidden = true end
+                end
+            end
+
+            local char = plr.Character
+            if not st then
+                st = { r = createRenderer(), char = nil, drawn = false, color = WHITE, name = plr.DisplayName }
+                states[plr] = st
+            end
+            if st.char ~= char then
                 refreshChar(st, char)
+                st.prop = nil
+                st.propSize = nil
             end
 
-            local drawn = false
-            local hideNow = char == nil
-            if not hideNow and teamCheck and lpTeam ~= nil and plr.Team == lpTeam then
-                hideNow = true
+            local minX, minY, minZ, maxX, maxY, maxZ
+
+            if not hidden then
+                local hum = st.hum
+                if hum and hum.Parent ~= char then
+                    refreshChar(st, char)
+                    hum = st.hum
+                end
+
+                if hum and hum.Health > 0 then
+                    -- Live rig: body parts only, tools/accessories excluded.
+                    if not st.parts or #st.parts == 0 or st.parts[1].Parent == nil then
+                        if nowScan >= st.partsCheckAt then
+                            st.partsCheckAt = nowScan + 1
+                            local parts, root = resolveBody(char)
+                            st.parts, st.root = parts, root
+                        end
+                    end
+                    local a, b, c, d, e, f = bodyAABB(st)
+                    if a then
+                        minX, minY, minZ, maxX, maxY, maxZ = a, b, c, d, e, f
+                        st.isProp = false
+                    elseif detectProps and char and char:FindFirstChildWhichIsA("BasePart") then
+                        -- Humanoid alive but the rig was swapped for a prop model.
+                        st.isProp = true
+                        local pos, half = propBounds(char, st)
+                        if pos and half then
+                            minX, minY, minZ = pos.X - half.X, pos.Y - half.Y, pos.Z - half.Z
+                            maxX, maxY, maxZ = pos.X + half.X, pos.Y + half.Y, pos.Z + half.Z
+                            st.root = char.PrimaryPart or char:FindFirstChildWhichIsA("BasePart")
+                        else
+                            hidden = true
+                        end
+                    else
+                        hidden = true
+                    end
+                elseif detectProps and not hum then
+                    -- Morphed into a prop / no living humanoid: track the model or morph prop.
+                    st.isProp = true
+                    local prop = st.prop
+                    if char and char:IsA("Model") and char:FindFirstChildWhichIsA("BasePart") then
+                        prop = char
+                    elseif not prop or prop.Parent == nil then
+                        if nowScan >= (st.scanAt or 0) then
+                            st.scanAt = nowScan + 2
+                            prop = scanProp(plr)
+                            if prop then st.prop = prop st.propSize = nil end
+                        end
+                    end
+                    if prop and prop.Parent ~= nil then
+                        local pos, half = propBounds(prop, st)
+                        if pos and half then
+                            minX, minY, minZ = pos.X - half.X, pos.Y - half.Y, pos.Z - half.Z
+                            maxX, maxY, maxZ = pos.X + half.X, pos.Y + half.Y, pos.Z + half.Z
+                            st.root = (prop:IsA("BasePart") and prop) or prop.PrimaryPart or prop:FindFirstChildWhichIsA("BasePart")
+                        end
+                    else
+                        hidden = true
+                    end
+                else
+                    hidden = true
+                end
             end
 
-            if not hideNow then
-                if not st then
-                    st = { r = createRenderer(), char = nil, drawn = false, color = WHITE }
-                    states[plr] = st
-                    refreshChar(st, char)
-                elseif st.char ~= char then
-                    refreshChar(st, char)
-                end
+            local root = st.root
+            if hidden or not root or not minX then
+                if st.drawn then hideAll(st) end
+            else
+                local rootPos = root.Position
+                local dx, dy, dz = rootPos.X - camPos.X, rootPos.Y - camPos.Y, rootPos.Z - camPos.Z
+                local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
 
-                local hum, head, root = st.hum, st.head, st.root
-                if not hum or hum.Parent ~= char or not head or head.Parent ~= char or not root or root.Parent ~= char then
-                    ensureParts(st, char)
-                    hum, head, root = st.hum, st.head, st.root
-                end
-
-                if hum and head and root and hum.Health > 0 and st.topOffset and st.botOffset then
-                    local rootPos = root.Position
-                    local dx, dy, dz = rootPos.X - camPos.X, rootPos.Y - camPos.Y, rootPos.Z - camPos.Z
-                    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-
-                    if dist <= maxDist then
-                        local topWorld = head.Position + st.topOffset
-                        local botWorld = rootPos - st.botOffset
-                        local relTop = camCF:PointToObjectSpace(topWorld)
-                        local relBot = camCF:PointToObjectSpace(botWorld)
-
-                        if relTop.Z < 0 and relBot.Z < 0 then
-                            local topPos = cam:WorldToViewportPoint(topWorld)
-                            local botPos = cam:WorldToViewportPoint(botWorld)
-                            local h = botPos.Y - topPos.Y
-                            local w = h * 0.52
-                            if h > 2 and w > 2 then
-                                local minX = math.floor(topPos.X - w * 0.5 + 0.5)
-                                local minY = math.floor(topPos.Y + 0.5)
-                                local boxW = math.max(1, math.floor(w + 0.5))
-                                local boxH = math.max(1, math.floor(h + 0.5))
-                                if minX < vp.X and minX + boxW > 0 and minY < vp.Y and minY + boxH > 0 then
-                                    local frac = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
-                                    local color = WHITE
-                                    if teamColorOn and plr.Team and plr.Team.TeamColor then
-                                        color = plr.Team.TeamColor.Color
-                                    elseif healthColorOn then
-                                        color = healthColor(frac)
-                                    end
-                                    st.color = color
-                                    local r = st.r
-                                    local cx = math.floor(minX + boxW * 0.5)
-
-                                    if showBox then
-                                        r.setBox(color, minX, minY, boxW, boxH, true)
-                                    else
-                                        r.setBox(color, 0, 0, 0, 0, false)
-                                    end
-
-                                    if showHealth then
-                                        r.setHealth(healthColor(frac), minX - 6, minY, 3, boxH, frac, true)
-                                    else
-                                        r.setHealth(color, 0, 0, 0, 0, 1, false)
-                                    end
-
-                                    if showName then
-                                        r.setName(plr.DisplayName, cx, minY - 18, color, true)
-                                    else
-                                        r.setName("", 0, 0, color, false)
-                                    end
-
-                                    if showDist then
-                                        r.setDistance(string.format("%d studs", math.floor(dist + 0.5)), cx, minY + boxH + 3, color, true)
-                                    else
-                                        r.setDistance("", 0, 0, color, false)
-                                    end
-
-                                    if showTracer then
-                                        r.setTracer(Vector2.new(vp.X * 0.5, vp.Y), Vector2.new(cx, minY + boxH), color, true)
-                                    else
-                                        r.setTracer(Vector2.new(), Vector2.new(), color, false)
-                                    end
-
-                                    st.stamp = frame
-                                    st.drawn = true
-                                    drawn = true
+                local drawn = false
+                if dist <= maxDist then
+                    local okProj = true
+                    local sMinX, sMinY, sMaxX, sMaxY = math.huge, math.huge, -math.huge, -math.huge
+                    -- 8 AABB corners -> project
+                    for ix = 0, 1 do
+                        local x = ix == 0 and minX or maxX
+                        for iy = 0, 1 do
+                            local y = iy == 0 and minY or maxY
+                            for iz = 0, 1 do
+                                local z = iz == 0 and minZ or maxZ
+                                local world = Vector3.new(x, y, z)
+                                local rel = camCF:PointToObjectSpace(world)
+                                if rel.Z >= 0 then
+                                    okProj = false
+                                    break
                                 end
+                                local sp = cam:WorldToViewportPoint(world)
+                                if sp.X < sMinX then sMinX = sp.X end
+                                if sp.Y < sMinY then sMinY = sp.Y end
+                                if sp.X > sMaxX then sMaxX = sp.X end
+                                if sp.Y > sMaxY then sMaxY = sp.Y end
                             end
+                            if not okProj then break end
+                        end
+                        if not okProj then break end
+                    end
+
+                    local w, h = sMaxX - sMinX, sMaxY - sMinY
+                    if okProj and w > 1 and h > 1 then
+                        local bx = math.floor(sMinX + 0.5)
+                        local by = math.floor(sMinY + 0.5)
+                        local bw = math.max(1, math.floor(w + 0.5))
+                        local bh = math.max(1, math.floor(h + 0.5))
+                        if bx < vp.X and bx + bw > 0 and by < vp.Y and by + bh > 0 then
+                            local frac = 1
+                            if hum then frac = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1) end
+                            local color = WHITE
+                            if st.isProp then
+                                color = PROP_COLOR
+                            elseif teamColorOn and plr.Team and plr.Team.TeamColor then
+                                color = plr.Team.TeamColor.Color
+                            elseif healthColorOn then
+                                color = healthColor(frac)
+                            end
+                            st.color = color
+                            local r = st.r
+                            local cx = bx + math.floor(bw * 0.5)
+
+                            if showBox then
+                                r.setBox(color, bx, by, bw, bh, true)
+                            else
+                                r.setBox(color, 0, 0, 0, 0, false)
+                            end
+
+                            if showHealth and not st.isProp then
+                                r.setHealth(healthColor(frac), bx - 6, by, 3, bh, frac, true)
+                            else
+                                r.setHealth(color, 0, 0, 0, 0, 1, false)
+                            end
+
+                            if showName then
+                                r.setName(st.name .. (st.isProp and " [prop]" or ""), cx, by - 18, color, true)
+                            else
+                                r.setName("", 0, 0, color, false)
+                            end
+
+                            if showDist then
+                                local studs = math.floor(dist + 0.5)
+                                if st.distInt ~= studs then
+                                    st.distInt = studs
+                                    st.distStr = studs .. " studs"
+                                end
+                                r.setDistance(st.distStr, cx, by + bh + 3, color, true)
+                            else
+                                r.setDistance("", 0, 0, color, false)
+                            end
+
+                            if showTracer then
+                                r.setTracer(Vector2.new(vp.X * 0.5, vp.Y), Vector2.new(cx, by + bh), color, true)
+                            else
+                                r.setTracer(Vector2.new(), Vector2.new(), color, false)
+                            end
+
+                            st.stamp = frame
+                            st.drawn = true
+                            drawn = true
                         end
                     end
                 end
 
                 if not drawn and st.drawn then
-                    hideAll(st)
-                end
-            else
-                if st and st.drawn then
                     hideAll(st)
                 end
             end
