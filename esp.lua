@@ -567,21 +567,32 @@ end
 local function resolveBody(char)
     local parts = {}
     local root = nil
-    local hasBody = false
     for _, d in ipairs(char:GetChildren()) do
         if d:IsA("BasePart") then
             if BODY_NAMES[d.Name] then
                 table.insert(parts, d)
-                hasBody = true
             elseif d.Name == "HumanoidRootPart" then
                 root = d
             end
         end
     end
-    if not root then root = char.PrimaryPart end
-    if #parts == 0 and root then
-        parts[1] = root
+    -- Some rigs nest the body parts under a wrapper Model/Folder. Fall back to a
+    -- bounded descendant scan, skipping anything inside a Tool or Accessory.
+    if #parts == 0 then
+        local seen, n = 0, 0
+        for _, d in ipairs(char:GetDescendants()) do
+            n += 1
+            if n > 600 then break end
+            if d:IsA("BasePart") and BODY_NAMES[d.Name] then
+                if not d:FindFirstAncestorOfClass("Tool") and not d:FindFirstAncestorOfClass("Accessory") then
+                    table.insert(parts, d)
+                    seen += 1
+                    if seen > 40 then break end
+                end
+            end
+        end
     end
+    if not root then root = char.PrimaryPart end
     return parts, root or parts[1]
 end
 
@@ -626,21 +637,26 @@ local function scanProp(plr)
 end
 
 local function propBounds(prop, st)
-    -- Returns part/pivot position + half extents for a morphed prop target.
+    -- Returns model centre position + half extents for a morph target. The
+    -- centre is the real bounding-box centre offset from the pivot part, so the
+    -- box frames the whole model instead of sitting on one limb.
     if prop:IsA("BasePart") then
         return prop.Position, prop.Size * 0.5
     end
-    if st.propSize == nil then
-        local ok, cf, size = pcall(prop.GetBoundingBox, prop)
-        if ok and cf and size then
-            st.propSize = size
-        else
-            st.propSize = Vector3.new(4, 4, 4)
-        end
-    end
     local pivot = prop.PrimaryPart or prop:FindFirstChildWhichIsA("BasePart")
     if not pivot then return nil end
-    return pivot.Position, st.propSize * 0.5
+    if st.propSize == nil or st.propPivot ~= pivot then
+        local ok, cf, size = pcall(prop.GetBoundingBox, prop)
+        st.propPivot = pivot
+        if ok and cf and size then
+            st.propSize = size
+            st.propCenterLocal = pivot.CFrame:PointToObjectSpace(cf.Position)
+        else
+            st.propSize = Vector3.new(4, 4, 4)
+            st.propCenterLocal = Vector3.zero
+        end
+    end
+    return pivot.CFrame:PointToWorldSpace(st.propCenterLocal), st.propSize * 0.5
 end
 
 local function refreshChar(st, char)
@@ -650,6 +666,8 @@ local function refreshChar(st, char)
     st.root = nil
     st.prop = nil
     st.propSize = nil
+    st.propPivot = nil
+    st.propCenterLocal = nil
     st.isProp = false
     st.partsCheckAt = 0
     if not char then return end
@@ -766,19 +784,23 @@ local function render()
 
                 if hum and hum.Health > 0 then
                     -- Live rig: body parts only, tools/accessories excluded.
-                    if not st.parts or #st.parts == 0 or st.parts[1].Parent == nil then
+                    if not st.parts or #st.parts < 2 or st.parts[1].Parent == nil then
                         if nowScan >= st.partsCheckAt then
                             st.partsCheckAt = nowScan + 1
                             local parts, root = resolveBody(char)
                             st.parts, st.root = parts, root
                         end
                     end
-                    local a, b, c, d, e, f = bodyAABB(st)
+                    local a, b, c, d, e, f
+                    if st.parts and #st.parts >= 2 then
+                        a, b, c, d, e, f = bodyAABB(st)
+                    end
                     if a then
                         minX, minY, minZ, maxX, maxY, maxZ = a, b, c, d, e, f
                         st.isProp = false
                     elseif detectProps and char and char:FindFirstChildWhichIsA("BasePart") then
-                        -- Humanoid alive but the rig was swapped for a prop model.
+                        -- Incomplete or swapped rig: frame the whole character model,
+                        -- centred on its bounding box, so no one gets a head-only box.
                         st.isProp = true
                         local pos, half = propBounds(char, st)
                         if pos and half then
@@ -801,7 +823,12 @@ local function render()
                         if nowScan >= (st.scanAt or 0) then
                             st.scanAt = nowScan + 2
                             prop = scanProp(plr)
-                            if prop then st.prop = prop st.propSize = nil end
+                            if prop then
+                                st.prop = prop
+                                st.propSize = nil
+                                st.propPivot = nil
+                                st.propCenterLocal = nil
+                            end
                         end
                     end
                     if prop and prop.Parent ~= nil then
