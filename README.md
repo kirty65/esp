@@ -12,22 +12,19 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/kirty65/esp/main/esp.
 
 ## How it works
 
-No game-specific offsets. For every player it reads `Character`, the `Humanoid`, the model bounding box (`Model:GetBoundingBox`) and the active `Camera`, projects the 8 box corners with `WorldToViewportPoint`, and draws:
+No game-specific offsets.
 
-- Box
-- Health bar (red → green)
-- Name (`DisplayName`)
-- Distance in studs
-- Tracer from screen bottom centre to the box
+- **Box on the player only** — built from the rig's body parts (Head, Torso / UpperTorso / LowerTorso, arms, legs, hands, feet), direct children of the Character. Tool handles, accessories, slap gloves and effect parts are never included, so the box does not swallow held items or grow with them.
+- **Prop / Hide-and-Seek detection** — if a player has no living humanoid rig (morphed prop), the script boxes the character model itself or scans top-level Workspace models/parts for one named after the player or carrying a `Player` / `UserId` / `Owner` / `Character` attribute (throttled, max once every 2 s per player). Prop targets are boxed in orange and labelled `[prop]`.
+- **Team check** — compares `Player.Team` with the local player's team; falls back to a `Team` attribute when Team objects are not used.
+- **Visuals** — Box, health bar (red → green), DisplayName, distance in studs, tracer, health colouring, team colouring, max distance slider.
 
-Uses the executor's `Drawing` API when available, otherwise falls back to ScreenGui frames.
+## Perf
 
-## Options (ESP tab)
+- Body-part list cached per character; world AABB computed from cached parts and projected as 8 corners.
+- Drawing property writes dirty-checked (only changed rounded values), same on the frame fallback.
+- Distance string cached per integer stud.
+- FPS cap dropdown: `30 FPS` / `60 FPS` / `120 FPS` (default 60).
+- Hide pass only touches drawn states; disabled loop allocates nothing.
 
-- **Enable ESP** + key picker chip (default `RightControl`)
-- Team check
-- Box / Health bar / Name / Distance / Tracer
-- Health colouring / Team colouring
-- Max distance slider (50–5000 studs, default 1000)
-
-Cleans up drawings/frames when players leave or `Library:Unload()` runs.
+Uses the executor's `Drawing` API when available, otherwise falls back to ScreenGui frames. Cleans up drawings/frames when players leave or `Library:Unload()` runs.
