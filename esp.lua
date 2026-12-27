@@ -47,7 +47,6 @@ local Cfg = {
     Name = true,
     Distance = true,
     Tracer = false,
-    NPCs = true,
     AutoReset = true,
     MaxDistance = 1000,
     HealthColor = false,
@@ -123,7 +122,6 @@ Main:AddToggle("ESP_Health", { Text = "Health bar", Default = true }):OnChanged(
 Main:AddToggle("ESP_Name", { Text = "Name", Default = true }):OnChanged(function(v) Cfg.Name = v == true end)
 Main:AddToggle("ESP_Distance", { Text = "Distance", Default = true }):OnChanged(function(v) Cfg.Distance = v == true end)
 Main:AddToggle("ESP_Tracer", { Text = "Tracer", Default = false }):OnChanged(function(v) Cfg.Tracer = v == true end)
-Main:AddToggle("ESP_NPCs", { Text = "NPCs (live + prop)", Default = true }):OnChanged(function(v) Cfg.NPCs = v == true end)
 Main:AddToggle("ESP_AutoReset", { Text = "Auto reset", Default = true }):OnChanged(function(v) Cfg.AutoReset = v == true end)
 
 Visuals:AddToggle("ESP_HealthColor", { Text = "Health colouring", Default = false }):OnChanged(function(v) Cfg.HealthColor = v == true end)
@@ -1466,18 +1464,12 @@ local function render()
         end
     end
 
-    if Cfg.NPCs then
-        if now >= npcScanAt then
-            npcScanAt = now + NPC_SCAN_INTERVAL
-            refreshNPCTargets(env.camPos)
-        end
-        for inst in pairs(npcTargets) do
-            processNPC(inst, env)
-        end
-    elseif npcScanAt ~= 0 then
-        npcScanAt = 0
-        for _, st in pairs(npcStates) do hideAll(st) end
-        npcTargets = {}
+    if now >= npcScanAt then
+        npcScanAt = now + NPC_SCAN_INTERVAL
+        refreshNPCTargets(env.camPos)
+    end
+    for inst in pairs(npcTargets) do
+        processNPC(inst, env)
     end
 end
 
