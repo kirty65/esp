@@ -18,10 +18,11 @@
     LowerTorso, arms, legs, hands, feet), with a bounded descendant fallback for
     wrapped rigs. Tools, accessories and slap/effect handles are never included.
 
-    Prop / Hide-and-Seek: players with no live Humanoid are matched to
-    morphed props by name, attributes, tags or child value objects, scanning
-    up to depth 3 with a bounded budget. NPCs (live Humanoids and tagged prop
-    forms) are tracked separately in violet/pink.
+    Prop / Hide-and-Seek (always on, no toggle): players with no live Humanoid
+    are matched to morphed props by name, attributes, tags or child value
+    objects, scanning up to depth 3 with a bounded budget. NPCs (live Humanoids
+    and tagged prop forms) are tracked separately in violet/pink. Team check
+    reads Team objects, team attributes, team Value objects and TeamColor.
 
     Perf: cached body parts, world-AABB -> 8 projected corners, dirty-checked
     Drawing setters, distance-string cache, FPS cap, throttled prop/NPC scans,
@@ -46,7 +47,6 @@ local Cfg = {
     Name = true,
     Distance = true,
     Tracer = false,
-    DetectProps = true,
     NPCs = true,
     AutoReset = true,
     MaxDistance = 1000,
@@ -123,7 +123,6 @@ Main:AddToggle("ESP_Health", { Text = "Health bar", Default = true }):OnChanged(
 Main:AddToggle("ESP_Name", { Text = "Name", Default = true }):OnChanged(function(v) Cfg.Name = v == true end)
 Main:AddToggle("ESP_Distance", { Text = "Distance", Default = true }):OnChanged(function(v) Cfg.Distance = v == true end)
 Main:AddToggle("ESP_Tracer", { Text = "Tracer", Default = false }):OnChanged(function(v) Cfg.Tracer = v == true end)
-Main:AddToggle("ESP_Props", { Text = "Detect prop forms", Default = true }):OnChanged(function(v) Cfg.DetectProps = v == true end)
 Main:AddToggle("ESP_NPCs", { Text = "NPCs (live + prop)", Default = true }):OnChanged(function(v) Cfg.NPCs = v == true end)
 Main:AddToggle("ESP_AutoReset", { Text = "Auto reset", Default = true }):OnChanged(function(v) Cfg.AutoReset = v == true end)
 
@@ -613,6 +612,9 @@ local function clearCaches(st)
     st.scanAt = 0
     st.humCheckAt = 0
     st.propRefreshAt = 0
+    st.teamAt = 0
+    st.teamKey = nil
+    st.teamVal = nil
     st.distInt = nil
     st.distStr = nil
 end
@@ -663,23 +665,94 @@ local function removePlayer(plr)
     end
 end
 
--- Team check: Team object when both players have one, else attribute fallbacks.
-local function isTeammate(plr, lpTeam)
-    local pTeam = plr.Team
-    if pTeam ~= nil and lpTeam ~= nil then
-        return pTeam == lpTeam
+-- Team check -----------------------------------------------------------------------------------------------------------
+-- Team signature = (source key, value). Supports Player.Team, team-like
+-- attributes on the Player or Character, team Value objects directly under the
+-- Player/Character (or inside one folder such as leaderstats), and a non-default
+-- Player.TeamColor. Cached per player for half a second.
+local TEAM_REFRESH = 0.5
+local TEAM_ATTRS = {
+    "Team", "TeamId", "TeamName", "TeamColor", "TeamColorName",
+    "Side", "Faction", "Allegiance",
+}
+local TEAM_VALUE_NAMES = {
+    Team = true, TeamId = true, TeamName = true, TeamColor = true,
+    TeamColorName = true, Side = true, Faction = true, Allegiance = true,
+}
+local DEFAULT_TEAM_COLORS = { ["White"] = true, ["Medium stone grey"] = true }
+
+local function readValueObj(obj)
+    local ok, v = pcall(function() return obj.Value end)
+    if ok then return v end
+    return nil
+end
+
+local function scanTeamValues(root)
+    if not root then return nil, nil end
+    local checked = 0
+    for _, c in ipairs(root:GetChildren()) do
+        checked += 1
+        if checked > 30 then break end
+        if c:IsA("ValueBase") and TEAM_VALUE_NAMES[c.Name] then
+            local v = readValueObj(c)
+            if v ~= nil and v ~= false then return c.Name, v end
+        elseif c:IsA("Folder") or c:IsA("Configuration") then
+            local n = 0
+            for _, cc in ipairs(c:GetChildren()) do
+                n += 1
+                if n > 30 then break end
+                if cc:IsA("ValueBase") and TEAM_VALUE_NAMES[cc.Name] then
+                    local v = readValueObj(cc)
+                    if v ~= nil and v ~= false then return cc.Name, v end
+                end
+            end
+        end
     end
-    local a = plr:GetAttribute("Team")
-    local b = LocalPlayer:GetAttribute("Team")
-    if a ~= nil and b ~= nil then
-        return a == b
+    return nil, nil
+end
+
+local function readTeam(plr, char)
+    local team = plr.Team
+    if team ~= nil then
+        return "Team", team
     end
-    local ca = plr:GetAttribute("TeamColor")
-    local cb = LocalPlayer:GetAttribute("TeamColor")
-    if ca ~= nil and cb ~= nil then
-        return ca == cb
+    for _, a in ipairs(TEAM_ATTRS) do
+        local v = plr:GetAttribute(a)
+        if v ~= nil and v ~= false then return "Attr:" .. a, v end
     end
-    return false
+    if char then
+        for _, a in ipairs(TEAM_ATTRS) do
+            local v = char:GetAttribute(a)
+            if v ~= nil and v ~= false then return "Attr:" .. a, v end
+        end
+    end
+    local k, v = scanTeamValues(plr)
+    if k then return "Val:" .. k, v end
+    if char then
+        k, v = scanTeamValues(char)
+        if k then return "Val:" .. k, v end
+    end
+    local tc = plr.TeamColor
+    if tc ~= nil and not DEFAULT_TEAM_COLORS[tc.Name] then
+        return "TeamColor", tc
+    end
+    return nil, nil
+end
+
+local function isSameTeam(k1, v1, k2, v2)
+    if k1 == nil or k2 == nil then return false end
+    return k1 == k2 and v1 == v2
+end
+
+local lpTeamAt, lpTeamKey, lpTeamVal, lpTeamObj = 0, nil, nil, nil
+local function getLocalTeam(now)
+    local curTeam = LocalPlayer.Team
+    if now >= lpTeamAt or curTeam ~= lpTeamObj then
+        lpTeamAt = now + TEAM_REFRESH
+        lpTeamObj = curTeam
+        lpTeamKey, lpTeamVal = readTeam(LocalPlayer, LocalPlayer.Character)
+    end
+    return lpTeamKey, lpTeamVal
 end
 
 -- Rig resolution -------------------------------------------------------------------------------------------------------
@@ -1077,9 +1150,15 @@ local function processPlayer(plr, env)
         states[plr] = st
     end
 
-    if env.teamCheck and isTeammate(plr, env.lpTeam) then
-        hideAll(st)
-        return
+    if env.teamCheck then
+        if env.now >= (st.teamAt or 0) then
+            st.teamAt = env.now + TEAM_REFRESH
+            st.teamKey, st.teamVal = readTeam(plr, plr.Character)
+        end
+        if isSameTeam(st.teamKey, st.teamVal, env.lpTeamKey, env.lpTeamVal) then
+            hideAll(st)
+            return
+        end
     end
 
     local char = plr.Character
@@ -1157,11 +1236,6 @@ local function processPlayer(plr, env)
 
     if hum then
         -- Dead Humanoid: never box the corpse.
-        hideAll(st)
-        return
-    end
-
-    if not env.detectProps then
         hideAll(st)
         return
     end
@@ -1306,11 +1380,6 @@ local function processNPC(inst, env)
         return
     end
 
-    if not env.detectProps then
-        hideAll(st)
-        return
-    end
-
     -- Prop-form NPC: tagged / attributed model or part without a Humanoid.
     if Cfg.AutoReset and env.now >= (st.propRefreshAt or 0) then
         st.propRefreshAt = env.now + AUTO_REFRESH
@@ -1368,6 +1437,10 @@ local function render()
     frame += 1
     local vp = cam.ViewportSize
     local camCF = cam.CFrame
+    local lpTeamKey, lpTeamVal = nil, nil
+    if Cfg.TeamCheck then
+        lpTeamKey, lpTeamVal = getLocalTeam(now)
+    end
     local env = {
         now = now,
         cam = cam,
@@ -1376,7 +1449,6 @@ local function render()
         vp = vp,
         maxDist = Cfg.MaxDistance,
         teamCheck = Cfg.TeamCheck,
-        detectProps = Cfg.DetectProps,
         showBox = Cfg.Box,
         showHealth = Cfg.Health,
         showName = Cfg.Name,
@@ -1384,7 +1456,8 @@ local function render()
         showTracer = Cfg.Tracer,
         healthColorOn = Cfg.HealthColor,
         teamColorOn = Cfg.TeamColor,
-        lpTeam = LocalPlayer.Team,
+        lpTeamKey = lpTeamKey,
+        lpTeamVal = lpTeamVal,
     }
 
     for _, plr in ipairs(Players:GetPlayers()) do
